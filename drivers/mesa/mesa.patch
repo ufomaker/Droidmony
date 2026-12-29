@@ -166,7 +166,7 @@
  dri2_teardown_device(struct dri2_egl_display *dri2_dpy)
 --- a/src/egl/drivers/dri2/platform_ohos.c
 +++ b/src/egl/drivers/dri2/platform_ohos.c
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,390 @@
 +/*
 + * EGL on HarmonyOS, for zink on the phone's own Vulkan driver (msh).
 + * Windows go through kopper: the system's Vulkan loader brings the swapchain for its windows. Buffers of the system become EGL images as dma-bufs.
@@ -174,6 +174,7 @@
 + * SPDX-License-Identifier: MIT
 + */
 +#include <dlfcn.h>
++#include <stdarg.h>
 +#include <stdbool.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -187,6 +188,33 @@
 +#include "eglglobals.h"
 +#include "kopper_interface.h"
 +#include "loader.h"
++
++
++static void
++oh_log(int level, const char *fmt, ...)
++{
++   static int (*fn)(int, int, unsigned, const char *, const char *, ...);
++   static int tried;
++   if (!p_atomic_read(&tried)) {
++      void *sym = dlsym(RTLD_DEFAULT, "HiLogPrint");
++      if (!sym) {
++         void *hl = dlopen("libhilog.so", RTLD_LAZY | RTLD_LOCAL);
++         if (!hl)
++            hl = dlopen("libhilog_ndk.z.so", RTLD_LAZY | RTLD_LOCAL);
++         if (hl)
++            sym = dlsym(hl, "HiLogPrint");
++      }
++      fn = sym;
++      p_atomic_set(&tried, 1);
++   }
++   char buf[384];
++   va_list ap;
++   va_start(ap, fmt);
++   vsnprintf(buf, sizeof buf, fmt, ap);
++   va_end(ap);
++   if (fn)
++      fn(3, level, 0xD001400, "mshegl", "%{public}s", buf);
++}
 +
 +#define EGL_NATIVE_BUFFER_OHOS_ 0x34E1
 +#define EGL_NATIVE_BUFFER_ANDROID_ 0x3140
@@ -233,12 +261,13 @@
 +   {12, PIPE_FORMAT_R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888},
 +   {11, PIPE_FORMAT_R8G8B8X8_UNORM, DRM_FORMAT_XBGR8888},
 +   {3, PIPE_FORMAT_B5G6R5_UNORM, DRM_FORMAT_RGB565},
-+   {35, PIPE_FORMAT_R10G10B10A2_UNORM, DRM_FORMAT_ABGR2101010},
-+   {40, PIPE_FORMAT_R16G16B16A16_FLOAT, DRM_FORMAT_ABGR16161616F},
++   {34, PIPE_FORMAT_R10G10B10A2_UNORM, DRM_FORMAT_ABGR2101010},
++   {39, PIPE_FORMAT_R16G16B16A16_FLOAT, DRM_FORMAT_ABGR16161616F},
 +   {20, PIPE_FORMAT_B8G8R8A8_UNORM, DRM_FORMAT_ARGB8888},
 +   {19, PIPE_FORMAT_B8G8R8X8_UNORM, DRM_FORMAT_XRGB8888},
 +   {24, PIPE_FORMAT_NONE, DRM_FORMAT_NV12},
 +   {25, PIPE_FORMAT_NONE, DRM_FORMAT_NV21},
++   {35, PIPE_FORMAT_NONE, DRM_FORMAT_P010},
 +   {36, PIPE_FORMAT_NONE, DRM_FORMAT_P010},
 +};
 +
@@ -260,21 +289,28 @@
 +   const struct dri_config *config;
 +
 +   if (!dri2_surf) {
++      oh_log(6, "create_surface: alloc failed type=0x%x", type);
 +      _eglError(EGL_BAD_ALLOC, "ohos_create_surface");
 +      return NULL;
 +   }
-+   if (!dri2_init_surface(&dri2_surf->base, disp, type, conf, attrib_list, false, window))
++   if (!dri2_init_surface(&dri2_surf->base, disp, type, conf, attrib_list, false, window)) {
++      oh_log(6, "create_surface: dri2_init_surface failed type=0x%x vis=%d", type, conf->NativeVisualID);
 +      goto fail;
++   }
 +   config = dri2_get_dri_config(dri2_egl_config(conf), type, dri2_surf->base.GLColorspace);
 +   if (!config) {
++      oh_log(6, "create_surface: no dri config type=0x%x vis=%d cs=%d", type, conf->NativeVisualID, dri2_surf->base.GLColorspace);
 +      _eglError(EGL_BAD_MATCH, "Unsupported surfacetype/colorspace configuration");
 +      goto fail;
 +   }
 +   dri2_surf->visual = dri2_image_format_for_pbuffer_config(dri2_dpy, config);
-+   if (dri2_surf->visual == PIPE_FORMAT_NONE)
++   if (dri2_surf->visual == PIPE_FORMAT_NONE) {
++      oh_log(6, "create_surface: visual PIPE_FORMAT_NONE type=0x%x vis=%d", type, conf->NativeVisualID);
 +      goto fail;
++   }
 +   if (type == EGL_WINDOW_BIT) {
 +      if (!window || !oh_load()) {
++         oh_log(6, "create_surface: bad window=%p oh_load=%d", window, oh_load());
 +         _eglError(EGL_BAD_NATIVE_WINDOW, "ohos_create_surface");
 +         goto fail;
 +      }
@@ -283,6 +319,7 @@
 +      ohos_window_size(window, &dri2_surf->base.Width, &dri2_surf->base.Height);
 +   }
 +   if (!dri2_create_drawable(dri2_dpy, config, dri2_surf, dri2_surf)) {
++      oh_log(6, "create_surface: dri2_create_drawable failed type=0x%x vis=%d %dx%d win=%p", type, conf->NativeVisualID, dri2_surf->base.Width, dri2_surf->base.Height, window);
 +      if (type == EGL_WINDOW_BIT)
 +         oh.unref(window);
 +      goto fail;
@@ -337,8 +374,10 @@
 +
 +   if (draw->Type != EGL_WINDOW_BIT)
 +      return EGL_TRUE;
-+   if (kopperSwapBuffers(dri2_surf->dri_drawable, __DRI2_FLUSH_CONTEXT | __DRI2_FLUSH_INVALIDATE_ANCILLARY, n, rects) < 0)
++   if (kopperSwapBuffers(dri2_surf->dri_drawable, __DRI2_FLUSH_CONTEXT | __DRI2_FLUSH_INVALIDATE_ANCILLARY, n, rects) < 0) {
++      oh_log(6, "swap_buffers failed %dx%d win=%p", draw->Width, draw->Height, draw->NativeSurface);
 +      return _eglError(EGL_BAD_NATIVE_WINDOW, "eglSwapBuffers");
++   }
 +   ohos_window_size(draw->NativeSurface, &draw->Width, &draw->Height);
 +   return EGL_TRUE;
 +}
@@ -367,6 +406,7 @@
 +
 +   struct oh_handle *h = buffer && oh_load() ? oh.handle(buffer) : NULL;
 +   if (!h || h->fd < 0) {
++      oh_log(6, "create_image: no buffer target=0x%x buf=%p h=%p fd=%d", target, buffer, h, h ? h->fd : -1);
 +      _eglError(EGL_BAD_PARAMETER, "eglCreateImage: no buffer");
 +      return NULL;
 +   }
@@ -375,6 +415,7 @@
 +      if (formats[i].oh == h->format)
 +         fourcc = formats[i].fourcc;
 +   if (!fourcc) {
++      oh_log(6, "create_image: unsupported oh_fmt=%d %dx%d", h->format, h->width, h->height);
 +      _eglError(EGL_BAD_PARAMETER, "eglCreateImage: format");
 +      return NULL;
 +   }
@@ -386,6 +427,7 @@
 +                                              yuv ? __DRI_YUV_COLOR_SPACE_ITU_REC709 : __DRI_YUV_COLOR_SPACE_UNDEFINED, yuv ? __DRI_YUV_NARROW_RANGE : __DRI_YUV_RANGE_UNDEFINED,
 +                                              __DRI_YUV_CHROMA_SITING_UNDEFINED, __DRI_YUV_CHROMA_SITING_UNDEFINED, 0, &error, buffer);
 +   if (!img) {
++      oh_log(6, "create_image: import failed oh_fmt=%d fourcc=0x%x %dx%d st=%d err=%u", h->format, fourcc, h->width, h->height, h->stride, error);
 +      _eglError(EGL_BAD_ALLOC, "eglCreateImage: import");
 +      return NULL;
 +   }
@@ -452,8 +494,10 @@
 +   dri2_dpy->swrast = dri2_dpy->swrast_not_kms = false;
 +   dri2_dpy->loader_funcs = &ohos_loader_funcs;
 +   disp->Device = _eglFindDevice(-1, true);
-+   if (!dri2_dpy->driver_name || !dri2_create_screen(disp))
++   if (!dri2_dpy->driver_name || !dri2_create_screen(disp)) {
++      oh_log(6, "init: dri2_create_screen(zink) failed");
 +      return _eglError(EGL_NOT_INITIALIZED, "zink");
++   }
 +
 +   dri2_setup_screen(disp);
 +   dri2_setup_swap_interval(disp, 1);
@@ -481,8 +525,11 @@
 +            n++;
 +      }
 +   }
-+   if (!n)
++   if (!n) {
++      oh_log(6, "init: no configs matched");
 +      return _eglError(EGL_NOT_INITIALIZED, "no configs");
++   }
++   oh_log(4, "init ok: configs=%d", n);
 +   dri2_dpy->vtbl = &ohos_vtbl;
 +   return EGL_TRUE;
 +}
